@@ -1,0 +1,50 @@
+services:
+  web:
+    build:
+      context: ./apps/web
+      dockerfile: Dockerfile
+    environment:
+      - NODE_ENV=production
+      - NEXT_PUBLIC_API_URL=${NEXT_PUBLIC_API_URL}
+    depends_on:
+      - api
+    labels:
+      - "coolify.managed=true"
+
+  api:
+    build:
+      context: ./apps/api
+      dockerfile: Dockerfile
+    environment:
+      - DATABASE_URL=${DATABASE_URL}
+      - REDIS_URL=${REDIS_URL}
+      - CORS_ORIGINS=${CORS_ORIGINS}
+      - ENVIRONMENT=production
+      - SENTRY_DSN=${SENTRY_DSN}
+    depends_on:
+      - db
+      - redis
+    labels:
+      - "coolify.managed=true"
+
+  db:
+    image: timescale/timescaledb:latest-pg16
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-postgres}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB:-kairos}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    labels:
+      - "coolify.managed=true"
+
+  redis:
+    image: redis:7-alpine
+    volumes:
+      - redisdata:/data
+    labels:
+      - "coolify.managed=true"
+
+volumes:
+  pgdata:
+  redisdata:
