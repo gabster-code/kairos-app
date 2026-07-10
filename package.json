@@ -1,0 +1,25 @@
+{
+  "name": "kairos-app",
+  "private": true,
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=apps/web",
+    "build": "npm run build --workspace=apps/web",
+    "start": "npm run start --workspace=apps/web",
+    "lint": "npm run lint --workspace=apps/web",
+    "typecheck": "npm run typecheck --workspace=apps/web",
+    "api:dev": "cd apps/api && uvicorn main:app --reload --port 8000",
+    "api:test": "cd apps/api && pytest",
+    "api:lint": "cd apps/api && ruff check .",
+    "api:typecheck": "cd apps/api && mypy ."
+  },
+  "devDependencies": {
+    "typescript": "^5.7.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

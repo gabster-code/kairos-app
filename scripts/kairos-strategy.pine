@@ -1,0 +1,156 @@
+// Kairos — Thesis Companion Strategy (Pine v6)
+// The DETERMINISTIC layer of the Kairos system. Runs on TradingView data.
+// It does NOT contain AI — Pine cannot call models or external APIs (Doc 03 §6).
+// The AI/news layer lives off-platform and reaches this script only via the
+// optional `newsConfInput` you set from a Kairos alert/webhook, or manually.
+//
+// This is the Python engine's TWIN: both must produce identical trades on
+// shared fixtures (golden-file parity contract, Doc 03 §5, Doc 05 §3).
+//
+// EDUCATIONAL / RESEARCH TEMPLATE. Not investment advice. Hypothetical
+// backtest results have inherent limitations and do not indicate future results.
+
+//@version=6
+strategy("Kairos Thesis Companion",
+     overlay=true,
+     initial_capital=50000,
+     default_qty_type=strategy.percent_of_equity,
+     default_qty_value=100,
+     commission_type=strategy.commission.percent,
+     commission_value=0.02,
+     slippage=3,
+     pyramiding=0,
+     calc_on_every_tick=false)
+
+// ─────────────────────────── INPUTS ───────────────────────────
+grpR = "Regime filter (the drawdown guard)"
+useRegime   = input.bool(true,  "Require risk-on regime", group=grpR)
+regimeSymbol= input.symbol("AMEX:SMH", "Sector proxy", group=grpR)
+benchSymbol = input.symbol("AMEX:SPY", "Broad benchmark", group=grpR)
+ratioLen    = input.int(50, "Ratio SMA length", minval=10, group=grpR)
+regimeSlow  = input.int(200,"Proxy long-term SMA", minval=50, group=grpR)
+
+grpE = "Entries"
+useBreakout = input.bool(true, "Donchian breakout", group=grpE)
+donLen      = input.int(55, "Donchian length", minval=10, group=grpE)
+usePullback = input.bool(true, "Pullback-in-trend", group=grpE)
+emaFast     = input.int(20, "EMA fast", minval=3, group=grpE)
+emaSlow     = input.int(50, "EMA slow", minval=10, group=grpE)
+rsiLen      = input.int(14, "RSI length", minval=2, group=grpE)
+rsiTrig     = input.int(45, "RSI re-cross level", minval=20, maxval=60, group=grpE)
+volLen      = input.int(20, "Volume avg length", minval=5, group=grpE)
+volMult     = input.float(1.2,"Breakout vol multiple", step=0.1, group=grpE)
+
+grpX = "Exits & risk"
+atrLen      = input.int(22, "ATR length", minval=5, group=grpX)
+chandMult   = input.float(3.0,"Chandelier ATR mult", step=0.25, group=grpX)
+riskPct     = input.float(0.75,"Risk % of equity / trade", step=0.05, group=grpX)
+maxPos      = input.int(6, "Max concurrent positions", minval=1, group=grpX)
+
+grpN = "News overlay (from Kairos, optional)"
+useNews     = input.bool(false,"Use news-confidence overlay", group=grpN, tooltip="Set from a Kairos webhook or manually. Widens eligibility and may raise size ONE tier. NEVER overrides the stop.")
+newsConf    = input.float(0.0, "News confidence 0–1", minval=0.0, maxval=1.0, step=0.01, group=grpN)
+newsThresh  = input.float(0.7, "Confidence threshold", minval=0.0, maxval=1.0, step=0.05, group=grpN)
+
+grpLiq = "Liquidity floor"
+useLiq      = input.bool(true, "Require $ volume floor", group=grpLiq)
+dollarFloor = input.float(5.0, "Median $ vol floor (millions)", step=0.5, group=grpLiq)
+
+// ─────────────────────────── REGIME ───────────────────────────
+proxy   = request.security(regimeSymbol, timeframe.period, close)
+bench   = request.security(benchSymbol,  timeframe.period, close)
+proxySMA= request.security(regimeSymbol, timeframe.period, ta.sma(close, regimeSlow))
+ratio   = proxy / bench
+ratioMA = ta.sma(ratio, ratioLen)
+riskOn  = (ratio > ratioMA) and (proxy > proxySMA)
+regimeOK= not useRegime or riskOn
+
+// ─────────────────────────── LIQUIDITY ───────────────────────────
+dollarVol = ta.sma(close * volume, 20)
+liqOK = not useLiq or (dollarVol > dollarFloor * 1e6)
+
+// ─────────────────────────── INDICATORS ───────────────────────────
+ef  = ta.ema(close, emaFast)
+es  = ta.ema(close, emaSlow)
+rsi = ta.rsi(close, rsiLen)
+atr = ta.atr(atrLen)
+volAvg = ta.sma(volume, volLen)
+
+// Donchian breakout (prior high, no look-ahead: use [1])
+donHigh = ta.highest(high, donLen)[1]
+breakoutSig = useBreakout and (close > donHigh) and (volume > volAvg * volMult)
+
+// Pullback-in-trend
+trendUp = ef > es
+inZone  = low <= ef and low >= es * 0.985
+rsiCross= ta.crossover(rsi, rsiTrig)
+pullbackSig = usePullback and trendUp and inZone and rsiCross
+
+// News overlay — widens eligibility & bumps size tier, never the stop
+newsOK   = not useNews or (newsConf >= newsThresh)
+newsBump = useNews and (newsConf >= newsThresh) ? 1.0 : 0.0  // one tier
+
+rawEntry = (breakoutSig or pullbackSig)
+canEnter = rawEntry and regimeOK and liqOK and newsOK and (strategy.opentrades < maxPos)
+
+// ─────────────────────────── SIZING (vol-scaled, risk-based) ───────────────────────────
+stopDist = atr * chandMult
+riskEquity = strategy.equity * (riskPct / 100.0)
+sizeTierMult = 1.0 + (newsBump * 0.5)   // news can raise size 1 tier (×1.5), capped
+qty = stopDist > 0 ? math.floor((riskEquity * sizeTierMult) / stopDist) : 0
+
+// ─────────────────────────── ORDERS ───────────────────────────
+if canEnter and qty > 0
+    strategy.entry("Long", strategy.long, qty=qty)
+
+// Chandelier trailing stop (ratchets up only) + regime-off exit
+var float chandStop = na
+if strategy.position_size > 0
+    newStop = ta.highest(high, atrLen) - atr * chandMult
+    chandStop := na(chandStop) ? newStop : math.max(chandStop, newStop)
+    strategy.exit("Trail", "Long", stop=chandStop)
+    if useRegime and not riskOn
+        strategy.close("Long", comment="Regime off")
+else
+    chandStop := na
+
+// ─────────────────────────── VISUALS ───────────────────────────
+plot(strategy.position_size > 0 ? chandStop : na, "Chandelier stop", color=color.new(#F0616D,0), style=plot.style_linebr, linewidth=2)
+plot(ef, "EMA fast", color=color.new(#F5A524,40))
+plot(es, "EMA slow", color=color.new(#8A9BAD,55))
+
+bgcolor(regimeOK ? na : color.new(#F0616D, 92), title="Risk-off shade")
+plotshape(breakoutSig and canEnter, "Breakout", shape.triangleup, location.belowbar, color=color.new(#F5A524,0), size=size.small)
+plotshape(pullbackSig and canEnter, "Pullback", shape.diamond,    location.belowbar, color=color.new(#3DD68C,0), size=size.tiny)
+
+// Regime + news telemetry table (instrument-panel styling)
+var table tel = table.new(position.top_right, 2, 5, bgcolor=color.new(#121820,10), border_color=color.new(#233040,0), border_width=1)
+if barstate.islast
+    table.cell(tel,0,0,"KAIROS", text_color=#F5A524, text_size=size.normal)
+    table.cell(tel,1,0,regimeOK ? "RISK-ON" : "RISK-OFF", text_color=regimeOK?#3DD68C:#F0616D, text_size=size.normal)
+    table.cell(tel,0,1,"Ratio vs MA", text_color=#8A9BAD, text_size=size.small)
+    table.cell(tel,1,1,str.tostring(ratio> ratioMA?"above":"below"), text_color=#E7EDF3, text_size=size.small)
+    table.cell(tel,0,2,"ATR stop $", text_color=#8A9BAD, text_size=size.small)
+    table.cell(tel,1,2,str.tostring(stopDist, "#.##"), text_color=#E7EDF3, text_size=size.small)
+    table.cell(tel,0,3,"News overlay", text_color=#8A9BAD, text_size=size.small)
+    table.cell(tel,1,3,useNews ? str.tostring(newsConf,"#.##") : "off", text_color=useNews and newsConf>=newsThresh?#F5A524:#8A9BAD, text_size=size.small)
+    table.cell(tel,0,4,"Open / max", text_color=#8A9BAD, text_size=size.small)
+    table.cell(tel,1,4,str.tostring(strategy.opentrades)+" / "+str.tostring(maxPos), text_color=#E7EDF3, text_size=size.small)
+
+// ─────────────────────────── ALERTS (webhook → Kairos logger) ───────────────────────────
+// JSON matches the Kairos webhook contract (Doc 03 §5/§8). HMAC signing handled server side.
+alertEntry = canEnter and qty > 0
+if alertEntry
+    alert('{"sys":"kairos","evt":"entry","ticker":"' + syminfo.ticker +
+          '","mode":"' + (breakoutSig?"breakout":"pullback") +
+          '","price":' + str.tostring(close,"#.##") +
+          ',"stop":' + str.tostring(close-stopDist,"#.##") +
+          ',"atr":' + str.tostring(atr,"#.##") +
+          ',"qty":' + str.tostring(qty) +
+          ',"riskPct":' + str.tostring(riskPct) +
+          ',"regime":"risk_on"}', alert.freq_once_per_bar_close)
+
+if strategy.position_size > 0 and useRegime and not riskOn
+    alert('{"sys":"kairos","evt":"exit","ticker":"' + syminfo.ticker +
+          '","reason":"regime_off","price":' + str.tostring(close,"#.##") + '}',
+          alert.freq_once_per_bar_close)
